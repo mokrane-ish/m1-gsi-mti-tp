@@ -10,9 +10,10 @@ Changing the look of the game (a new player.png, a new background.jpg,
 ...) only means replacing a file under assets/ - nothing in this file
 or in model.py needs to change.
 """
+import math
 import os
 import pygame
-from model import Shieldable, ZombieMonster, ChickenMonster
+from model import Shieldable, ZombieMonster, ChickenMonster, list_active_abilities
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ASSETS_DIR = os.path.join(BASE_DIR, "assets")
@@ -44,6 +45,24 @@ WHITE = (255, 255, 255)
 DARK_GRAY = (40, 40, 40)
 CYAN = (80, 220, 255)
 ORANGE = (255, 140, 0)
+GOLD = (255, 215, 0)
+
+# One aura color per ability name, purely a View-side display choice -
+# the Model only ever says "Invincible" / "Speed Boost" / "Damage Boost".
+ABILITY_COLORS = {
+    "Invincible": GOLD,
+    "Speed Boost": CYAN,
+    "Damage Boost": (255, 80, 80),
+}
+REWARD_COLORS = {
+    "invincibility": GOLD,
+    "speed": CYAN,
+    "damage": (255, 80, 80),
+    "decoy": (180, 100, 255),
+    "multishot": (255, 120, 220),
+    "health": GREEN,
+    "rapid_fire": ORANGE,
+}
 
 
 class GameRenderer:
@@ -124,9 +143,65 @@ class GameRenderer:
         self.screen.blit(self.backgrounds[world.current_world], (0, 0))
 
     def draw_player(self, player):
-        if player.is_alive:
-            sprite = pygame.transform.scale(self.player_image, player.rect.size)
-            self.screen.blit(sprite, player.rect)
+        if not player.is_alive:
+            return
+        sprite = pygame.transform.scale(self.player_image, player.rect.size)
+        self.screen.blit(sprite, player.rect)
+
+        # Only protection uses a circle. Other active effects use animated
+        # dust and sparkles around the player.
+        abilities = {ability_name for ability_name, _seconds_left in list_active_abilities(player)}
+        if "Invincible" in abilities:
+            pygame.draw.ellipse(self.screen, GOLD, player.rect.inflate(14, 14), width=3)
+        particle_colors = {
+            "Speed Boost": CYAN,
+            "Damage Boost": (255, 80, 80),
+            "Multi Shot": (255, 120, 220),
+            "Rapid Fire": ORANGE,
+        }
+        tick = pygame.time.get_ticks() / 180
+        for effect_index, (ability_name, color) in enumerate(particle_colors.items()):
+            if ability_name not in abilities:
+                continue
+            for particle_index in range(6):
+                angle = tick + effect_index * 1.9 + particle_index * math.tau / 6
+                radius = 45 + math.sin(tick * 1.7 + particle_index) * 9
+                x = int(player.rect.centerx + math.cos(angle) * radius)
+                y = int(player.rect.centery + math.sin(angle * 1.35) * radius * 0.55)
+                size = 2 + (particle_index % 2)
+                pygame.draw.circle(self.screen, color, (x, y), size)
+
+    def draw_reward(self, reward):
+        color = REWARD_COLORS.get(reward.reward_type, WHITE)
+        phase = reward.animation_frame * 0.18
+        pulse = int(2 + math.sin(phase) * 2)
+        bob = int(math.sin(phase * 1.3) * 3)
+        display_rect = reward.rect.inflate(pulse * 2, pulse * 2).move(0, bob)
+        glow_rect = display_rect.inflate(8, 8)
+        pygame.draw.ellipse(self.screen, color, glow_rect, width=1)
+        cx, cy = display_rect.center
+        radius = display_rect.width // 2
+        diamond = [(cx, cy - radius), (cx + radius, cy), (cx, cy + radius), (cx - radius, cy)]
+        pygame.draw.polygon(self.screen, color, diamond)
+        pygame.draw.polygon(self.screen, DARK_GRAY, diamond, width=2)
+        letter = (
+            "C" if reward.reward_type == "decoy"
+            else "M" if reward.reward_type == "multishot"
+            else "R" if reward.reward_type == "rapid_fire"
+            else "+" if reward.reward_type == "health"
+            else reward.reward_type[0].upper()
+        )
+        letter_surface = self.label_font.render(letter, True, DARK_GRAY)
+        self.screen.blit(letter_surface, letter_surface.get_rect(center=display_rect.center))
+
+    def draw_decoy(self, decoy):
+        """Draw the zombie distraction as a translucent player clone."""
+        if decoy is None or not decoy.is_alive:
+            return
+        sprite = pygame.transform.scale(self.player_image, decoy.rect.size).copy()
+        sprite.set_alpha(135)
+        self.screen.blit(sprite, decoy.rect)
+        pygame.draw.ellipse(self.screen, (180, 100, 255), decoy.rect.inflate(10, 10), width=2)
 
     def _sprite_for(self, monster):
         if isinstance(monster, ZombieMonster):
@@ -179,13 +254,22 @@ class GameRenderer:
 
     def draw_info_panel(self, world):
         """Top-left panel: score, player health, world and game status."""
-        status_text = "Playing" if world.status == "playing" else "Game Over"
+        status_text = {
+            "playing": "Playing",
+            "paused": "Paused",
+            "game_over": "Game Over",
+        }.get(world.status, world.status.capitalize())
         lines = [
             f"World: {world.current_world.capitalize()}",
+            f"Wave: {world.current_wave.number}",
             f"Score: {world.score}",
             f"Health: {int(world.player.health)}/{int(world.player.max_health)}",
             f"Status: {status_text}",
         ]
+        for ability_name, seconds_left in list_active_abilities(world.player):
+            lines.append(f"{ability_name}: {seconds_left}s")
+        if world.current_world == "graveyard":
+            lines.append(f"Decoys: {world.player.decoy_charges} (C to deploy)")
         panel_width, line_height, padding = 200, 22, 8
         panel_height = len(lines) * line_height + padding
         panel = pygame.Surface((panel_width, panel_height))
@@ -198,9 +282,71 @@ class GameRenderer:
             self.screen.blit(text_surface, (10 + padding // 2, 10 + padding // 2 + i * line_height))
 
     def draw_game_over_overlay(self):
-        text = self.overlay_font.render("GAME OVER - Press R to Restart", True, RED)
+        text = self.overlay_font.render("GAME OVER - R: Restart   M: Worlds", True, RED)
         text_rect = text.get_rect(center=(self.width // 2, self.height // 2))
         self.screen.blit(text, text_rect)
+
+    def draw_wave_banner(self, world):
+        """Briefly announce each new wave without pausing the game."""
+        if world.wave_banner_timer <= 0:
+            return
+        alpha = min(255, world.wave_banner_timer * 3)
+        text = self.overlay_font.render(f"WAVE {world.current_wave.number}", True, GOLD)
+        text.set_alpha(alpha)
+        shadow = self.overlay_font.render(f"WAVE {world.current_wave.number}", True, DARK_GRAY)
+        shadow.set_alpha(alpha)
+        center = (self.width // 2, self.height // 2 - 80)
+        self.screen.blit(shadow, shadow.get_rect(center=(center[0] + 2, center[1] + 2)))
+        self.screen.blit(text, text.get_rect(center=center))
+
+    def draw_pause_overlay(self):
+        overlay = pygame.Surface((self.width, self.height))
+        overlay.set_alpha(185)
+        overlay.fill(DARK_GRAY)
+        self.screen.blit(overlay, (0, 0))
+
+        title = self.overlay_font.render("PAUSED", True, WHITE)
+        self.screen.blit(title, title.get_rect(center=(self.width // 2, self.height // 2 - 55)))
+        for action, label, rect in self.pause_buttons():
+            pygame.draw.rect(self.screen, (75, 75, 75), rect, border_radius=8)
+            pygame.draw.rect(self.screen, WHITE, rect, width=2, border_radius=8)
+            text = self.menu_option_font.render(label, True, WHITE)
+            self.screen.blit(text, text.get_rect(center=rect.center))
+
+    def world_selection_buttons(self):
+        """Return the visible menu's actions and hit boxes for Controller."""
+        labels = (
+            ("forest", "1 - Forest (Chickens)"),
+            ("graveyard", "2 - Graveyard (Zombies)"),
+            ("classic", "3 - Classic (Monsters)"),
+        )
+        return [
+            (action, label, pygame.Rect(self.width // 2 - 210, 270 + index * 50, 420, 40))
+            for index, (action, label) in enumerate(labels)
+        ]
+
+    def pause_buttons(self):
+        labels = (
+            ("resume", "Resume (P / Esc)"),
+            ("world_selection", "World Selection (M)"),
+            ("quit", "Quit Game (Q)"),
+        )
+        return [
+            (action, label, pygame.Rect(self.width // 2 - 220, 275 + index * 52, 440, 42))
+            for index, (action, label) in enumerate(labels)
+        ]
+
+    def world_selection_action_at(self, position):
+        for action, _label, rect in self.world_selection_buttons():
+            if rect.collidepoint(position):
+                return action
+        return None
+
+    def pause_action_at(self, position):
+        for action, _label, rect in self.pause_buttons():
+            if rect.collidepoint(position):
+                return action
+        return None
 
     def draw_world_selection(self):
         self.screen.blit(self.backgrounds["classic"], (0, 0))
@@ -214,17 +360,14 @@ class GameRenderer:
         title = self.overlay_font.render("Choose Your World", True, WHITE)
         self.screen.blit(title, title.get_rect(center=(self.width // 2, panel_rect.y + 55)))
 
-        subtitle = self.panel_font.render("Press a number to start playing", True, WHITE)
+        subtitle = self.panel_font.render("Click a world or press its number", True, WHITE)
         self.screen.blit(subtitle, subtitle.get_rect(center=(self.width // 2, panel_rect.y + 112)))
 
-        options = (
-            "1 - Forest (Chickens)",
-            "2 - Graveyard (Zombies)",
-            "3 - Classic (Monsters)",
-        )
-        for index, option in enumerate(options):
-            text = self.menu_option_font.render(option, True, WHITE)
-            self.screen.blit(text, text.get_rect(center=(self.width // 2, panel_rect.y + 170 + index * 45)))
+        for _action, label, rect in self.world_selection_buttons():
+            pygame.draw.rect(self.screen, (75, 75, 75), rect, border_radius=8)
+            pygame.draw.rect(self.screen, WHITE, rect, width=2, border_radius=8)
+            text = self.menu_option_font.render(label, True, WHITE)
+            self.screen.blit(text, text.get_rect(center=rect.center))
 
         pygame.display.flip()
 
@@ -234,6 +377,10 @@ class GameRenderer:
 
         self.draw_player(world.player)
         self.draw_health_bar(world.player)
+
+        self.draw_decoy(world.decoy)
+        if world.decoy is not None:
+            self.draw_health_bar(world.decoy)
 
         for monster in world.monsters:
             self.draw_monster(monster)
@@ -245,9 +392,15 @@ class GameRenderer:
         for e_bullet in world.enemy_bullets:
             self.draw_enemy_bullet(e_bullet)
 
+        for reward in world.rewards:
+            self.draw_reward(reward)
+
         self.draw_info_panel(world)
+        self.draw_wave_banner(world)
 
         if world.status == "game_over":
             self.draw_game_over_overlay()
+        elif world.status == "paused":
+            self.draw_pause_overlay()
 
         pygame.display.flip()

@@ -33,6 +33,19 @@ class GameController:
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 self.running = False
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                if self.world.status == "menu":
+                    world_name = self.view.world_selection_action_at(event.pos)
+                    if world_name is not None:
+                        self.world.set_world(world_name)
+                elif self.world.status == "paused":
+                    action = self.view.pause_action_at(event.pos)
+                    if action == "resume":
+                        self.world.resume()
+                    elif action == "world_selection":
+                        self.world.return_to_world_selection()
+                    elif action == "quit":
+                        self.running = False
             elif event.type == pygame.KEYDOWN:
                 if self.world.status == "menu":
                     if event.key == pygame.K_1:
@@ -45,6 +58,20 @@ class GameController:
                         self.running = False
                 elif event.key == pygame.K_r and self.world.status == "game_over":
                     self.world.reset()
+                elif event.key == pygame.K_m and self.world.status == "game_over":
+                    self.world.return_to_world_selection()
+                elif self.world.status == "playing":
+                    if event.key in (pygame.K_ESCAPE, pygame.K_p):
+                        self.world.pause()
+                    elif event.key == pygame.K_c:
+                        self.world.activate_decoy()
+                elif self.world.status == "paused":
+                    if event.key in (pygame.K_ESCAPE, pygame.K_p):
+                        self.world.resume()
+                    elif event.key == pygame.K_m:
+                        self.world.return_to_world_selection()
+                    elif event.key == pygame.K_q:
+                        self.running = False
 
         if self.world.status != "playing":
             return
@@ -64,7 +91,10 @@ class GameController:
         player.clamp(self.width, self.height)
 
         if keys[pygame.K_SPACE] and player.can_shoot():
-            self.world.bullets.append(player.shoot())
+            shots = player.shoot()
+            if not isinstance(shots, list):
+                shots = [shots]
+            self.world.bullets.extend(shots)
             self.view.play_shoot_sound()
 
     def update(self):

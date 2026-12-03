@@ -96,22 +96,42 @@ class Shieldable(ABC):
 # 3. Projectiles & Player (state only - no image, no sound)
 # ==========================================================
 class Bullet:
-    """A projectile shot by the Player. Pure state, no rendering."""
+    """A projectile shot by the Player. Pure state, no rendering.
+
+    A bullet normally travels straight up.  Temporary multi-shot powerups
+    supply a different velocity to form a fan or a full circle.
+    """
 
     WIDTH = 20
     HEIGHT = 32
 
-    def __init__(self, x: int, y: int, weapon_type: str = "bullet", damage: float = 25.0):
+    def __init__(
+        self,
+        x: int,
+        y: int,
+        weapon_type: str = "bullet",
+        damage: float = 25.0,
+        velocity_x: float = 0,
+        velocity_y: float = None,
+    ):
         self.rect = pygame.Rect(x - self.WIDTH // 2, y, self.WIDTH, self.HEIGHT)
         self.speed = 8
         self.weapon_type = weapon_type
         self.damage = damage
+        self.velocity_x = velocity_x
+        self.velocity_y = -self.speed if velocity_y is None else velocity_y
         self.is_active = True
 
-    def update(self):
+    def update(self, screen_width: int = SCREEN_WIDTH, screen_height: int = SCREEN_HEIGHT):
         """Move projectile upward and deactivate when off-screen."""
-        self.rect.y -= self.speed
-        if self.rect.bottom < 0:
+        self.rect.x += round(self.velocity_x)
+        self.rect.y += round(self.velocity_y)
+        if (
+            self.rect.bottom < 0
+            or self.rect.top > screen_height
+            or self.rect.right < 0
+            or self.rect.left > screen_width
+        ):
             self.is_active = False
 
 
@@ -160,6 +180,13 @@ class Player:
         self.max_health = 100
         self.health = 100
         self.is_alive = True
+        # Set by GameWorld when a world starts; MultiShotDecorator reads it
+        # through the normal decorator forwarding chain.
+        self.shot_pattern = "fan"
+        # Graveyard-only: how many Decoys the player can still drop (see
+        # Reward "decoy" and GameWorld.activate_decoy). Not a timed
+        # ability, so it is plain state here, not a Decorator.
+        self.decoy_charges = 0
 
     def take_damage(self, amount: int):
         if not self.is_alive:
@@ -196,6 +223,291 @@ class Player:
         """Create and return a new Bullet, and reset the cooldown."""
         self.cooldown = 15
         return Bullet(self.rect.centerx, self.rect.top)
+
+
+# ==========================================================
+# 3bis. Decorator: temporary player abilities, from rewards
+# ==========================================================
+class PlayerAbilityDecorator:
+    """Base Decorator. Wraps a Player (or another decorator) and forwards
+    every attribute/method it doesn't define itself to whatever it wraps,
+    via __getattr__. This is a real stack of wrapper objects, not a set
+    of boolean flags glued onto Player: Controller and View keep calling
+    world.player.move_left() / .shoot() / .rect / .health exactly as
+    before, with no idea whether, or how deeply, it is wrapped."""
+
+    DURATION_FRAMES = 60 * FPS  # 60 seconds by default
+
+    def __init__(self, wrapped):
+        self.wrapped = wrapped
+        self.timer = self.DURATION_FRAMES
+
+    def __getattr__(self, name):
+        # Only reached when `name` is not found on this decorator itself,
+        # so plain attributes (rect, health, label, ...) and methods this
+        # concrete decorator doesn't override both forward correctly.
+        return getattr(self.wrapped, name)
+
+    def tick_ability(self) -> bool:
+        """Count this layer's timer down. Returns True once expired."""
+        self.timer -= 1
+        return self.timer <= 0
+
+
+class InvincibleDecorator(PlayerAbilityDecorator):
+    """Ignores all damage while active."""
+    ability_name = "Invincible"
+
+    def take_damage(self, amount):
+        pass
+
+
+class SpeedBoostDecorator(PlayerAbilityDecorator):
+    """Moves faster than the wrapped player's own speed."""
+    ability_name = "Speed Boost"
+    MULTIPLIER = 1.8
+
+    def move_left(self):
+        self.wrapped.rect.x -= int(self.wrapped.speed * self.MULTIPLIER)
+
+    def move_right(self):
+        self.wrapped.rect.x += int(self.wrapped.speed * self.MULTIPLIER)
+
+    def move_up(self):
+        self.wrapped.rect.y -= int(self.wrapped.speed * self.MULTIPLIER)
+
+    def move_down(self):
+        self.wrapped.rect.y += int(self.wrapped.speed * self.MULTIPLIER)
+
+
+class DamageBoostDecorator(PlayerAbilityDecorator):
+    """Bullets fired while active deal extra damage."""
+    ability_name = "Damage Boost"
+    MULTIPLIER = 2.0
+
+    def shoot(self):
+        shots = self.wrapped.shoot()
+        shot_list = shots if isinstance(shots, list) else [shots]
+        for bullet in shot_list:
+            bullet.damage *= self.MULTIPLIER
+        return shots
+
+
+class MultiShotDecorator(PlayerAbilityDecorator):
+    """Turns one shot into a three-bullet fan or a radial burst.
+
+    Forest and Classic use an upward three-way fan. Graveyard uses eight
+    evenly-spaced directions so the player can defend against zombies from
+    all sides.
+    """
+    ability_name = "Multi Shot"
+    FAN_VELOCITIES = ((-3, -7), (0, -8), (3, -7))
+    RADIAL_BULLETS = 8
+
+    def shoot(self):
+        shot = self.wrapped.shoot()
+        source = shot[0] if isinstance(shot, list) else shot
+        if self.shot_pattern == "radial":
+            velocities = [
+                (
+                    math.cos(2 * math.pi * index / self.RADIAL_BULLETS) * source.speed,
+                    math.sin(2 * math.pi * index / self.RADIAL_BULLETS) * source.speed,
+                )
+                for index in range(self.RADIAL_BULLETS)
+            ]
+        else:
+            velocities = self.FAN_VELOCITIES
+        return [
+            Bullet(
+                self.rect.centerx,
+                self.rect.top,
+                weapon_type=source.weapon_type,
+                damage=source.damage,
+                velocity_x=velocity_x,
+                velocity_y=velocity_y,
+            )
+            for velocity_x, velocity_y in velocities
+        ]
+
+
+class RapidFireDecorator(PlayerAbilityDecorator):
+    """Shortens the normal delay between shots while the reward is active."""
+    ability_name = "Rapid Fire"
+    COOLDOWN_FRAMES = 5
+
+    def shoot(self):
+        shots = self.wrapped.shoot()
+        # Player.shoot() sets the normal 15-frame cooldown. Reset the real
+        # Player's state after every shot so this decorator works regardless
+        # of its place in an ability stack.
+        base_player(self).cooldown = self.COOLDOWN_FRAMES
+        return shots
+
+
+REWARD_DECORATORS = {
+    "invincibility": InvincibleDecorator,
+    "speed": SpeedBoostDecorator,
+    "damage": DamageBoostDecorator,
+    "multishot": MultiShotDecorator,
+    "rapid_fire": RapidFireDecorator,
+}
+
+
+def list_active_abilities(player) -> list:
+    """Walk a (possibly) decorated player from the outside in and list
+    each active ability with its remaining seconds. Pure model-side
+    helper so the View never needs to know the decorator chain's shape -
+    it just asks for the list. Returns [] for a plain, undecorated Player."""
+    abilities = []
+    node = player
+    while hasattr(node, "tick_ability"):
+        abilities.append((node.ability_name, max(0, node.timer // FPS)))
+        node = node.wrapped
+    return abilities
+
+
+def find_ability_layer(player, decorator_cls):
+    """Look for an already-active layer of exactly this decorator class
+    anywhere in the stack. Used so picking up a second Speed Boost resets
+    the existing timer instead of adding a redundant second layer."""
+    node = player
+    while hasattr(node, "tick_ability"):
+        if type(node) is decorator_cls:
+            return node
+        node = node.wrapped
+    return None
+
+
+def base_player(player) -> "Player":
+    """Walk down a (possibly) decorated player to the real Player
+    underneath. __getattr__ on the decorators only forwards reads, not
+    writes, so state that must persist regardless of which abilities are
+    currently wrapped on top (e.g. decoy charges) is always read/written
+    through this, never through `player` directly."""
+    node = player
+    while hasattr(node, "wrapped"):
+        node = node.wrapped
+    return node
+
+
+class Reward:
+    """A pickup dropped by a defeated monster (Observer-triggered). Pure
+    state - no image, no sound. It falls all the way down the screen and
+    disappears after leaving it, so pickups cannot accumulate at the
+    bottom. Picking up an ability-type reward wraps the
+    player in the matching Decorator (or refreshes it, see
+    find_ability_layer); picking up "decoy" (Graveyard-only) instead adds
+    one decoy charge - a different mechanic entirely, not a Decorator,
+    since it is a stored, player-triggered item rather than a timed effect."""
+
+    WIDTH = 28
+    HEIGHT = 28
+    TYPES = ("invincibility", "speed", "damage", "multishot", "rapid_fire", "health")
+    FALL_SPEED = 2
+    HEAL_AMOUNT = 30
+
+    def __init__(self, x: int, y: int, reward_type: str = None):
+        self.reward_type = reward_type or random.choice(self.TYPES)
+        self.rect = pygame.Rect(x - self.WIDTH // 2, y - self.HEIGHT // 2, self.WIDTH, self.HEIGHT)
+        self.animation_frame = 0
+        self.is_active = True
+
+    def update(self, screen_height: int) -> bool:
+        """Fall until off-screen and advance the View's animation clock."""
+        self.animation_frame += 1
+        self.rect.y += self.FALL_SPEED
+        if self.rect.top > screen_height:
+            self.is_active = False
+        return self.is_active
+
+
+class Decoy:
+    """Graveyard-only: a stand-in the player can drop (see Player.decoy_
+    charges and GameWorld.activate_decoy) so zombies target and attack it
+    instead of the real player. Pure state, shaped like a tiny Monster
+    (rect, health, is_alive) but not a Monster subclass - it never
+    attacks or scores points, it only absorbs zombie attention and hits."""
+
+    WIDTH = 80
+    HEIGHT = 80
+    MAX_HEALTH = 60
+    LIFETIME_FRAMES = 20 * FPS  # disappears on its own after 20s either way
+
+    def __init__(self, x: int, y: int):
+        self.rect = pygame.Rect(x, y, self.WIDTH, self.HEIGHT)
+        self.label = "Decoy"
+        self.max_health = self.MAX_HEALTH
+        self.health = self.MAX_HEALTH
+        self.is_alive = True
+        self.lifetime = self.LIFETIME_FRAMES
+
+    def take_damage(self, amount):
+        if not self.is_alive:
+            return
+        self.health = max(0, self.health - amount)
+        if self.health == 0:
+            self.is_alive = False
+
+    def update(self):
+        self.lifetime -= 1
+        if self.lifetime <= 0:
+            self.is_alive = False
+
+
+# ==========================================================
+# 3ter. Observer: independent reactions to a monster's death
+# ==========================================================
+class Observer(ABC):
+    @abstractmethod
+    def on_monster_killed(self, monster, world):
+        pass
+
+
+class Subject:
+    """Minimal Observer subject. GameWorld publishes one event here
+    ('a monster died') and every attached Observer reacts on its own,
+    independently of the others and of the collision code that found
+    the death in the first place."""
+
+    def __init__(self):
+        self._observers: list = []
+
+    def attach(self, observer: Observer):
+        self._observers.append(observer)
+
+    def detach(self, observer: Observer):
+        if observer in self._observers:
+            self._observers.remove(observer)
+
+    def notify(self, monster, world):
+        for observer in self._observers:
+            observer.on_monster_killed(monster, world)
+
+
+class RewardDropObserver(Observer):
+    """With a small chance, drops a Reward where the monster died. In the
+    Graveyard world only, the special "decoy" type can also drop -
+    Forest/Classic never offer it, same way each world keeps its own
+    exclusive monster kind (Abstract Factory)."""
+    DROP_CHANCE = 0.2
+    GRAVEYARD_ONLY_TYPES = ("decoy",)
+
+    def on_monster_killed(self, monster, world):
+        if random.random() < self.DROP_CHANCE:
+            types = list(Reward.TYPES)
+            if world.current_world == "graveyard":
+                types.extend(self.GRAVEYARD_ONLY_TYPES)
+            reward_type = random.choice(types)
+            world.rewards.append(Reward(monster.rect.centerx, monster.rect.centery, reward_type=reward_type))
+
+
+class WaveProgressObserver(Observer):
+    """Checks whether that death cleared the current wave, and if so,
+    asks GameWorld to build the next one."""
+
+    def on_monster_killed(self, monster, world):
+        if world.current_wave.is_cleared():
+            world._advance_wave()
 
 
 # ==========================================================
@@ -237,7 +549,7 @@ class Monster:
             self.is_alive = False
             self.death_timer = self.DEATH_LINGER_FRAMES
 
-    def update(self, screen_width: int, screen_height: int, enemy_bullets: list, player: Player = None):
+    def update(self, screen_width: int, screen_height: int, enemy_bullets: list, player: Player = None, may_charge: bool = True):
         """Polymorphic update hook safe for any Monster subtype (LSP)."""
         pass
 
@@ -258,7 +570,7 @@ class NormalMonster(Monster, Movable):
         if self.rect.right >= screen_width or self.rect.left <= 0:
             self.speed_x *= -1
 
-    def update(self, screen_width: int, screen_height: int, enemy_bullets: list, player: Player = None):
+    def update(self, screen_width: int, screen_height: int, enemy_bullets: list, player: Player = None, may_charge: bool = True):
         if self.is_alive:
             self.move(screen_width)
 
@@ -276,7 +588,7 @@ class FastMonster(Monster, Movable):
         if self.rect.right >= screen_width or self.rect.left <= 0:
             self.speed_x *= -1
 
-    def update(self, screen_width: int, screen_height: int, enemy_bullets: list, player: Player = None):
+    def update(self, screen_width: int, screen_height: int, enemy_bullets: list, player: Player = None, may_charge: bool = True):
         if self.is_alive:
             self.move(screen_width)
 
@@ -301,7 +613,7 @@ class FlyingMonster(Monster, Movable, Flyable):
         new_y = int(self.base_y + math.sin(self.flight_tick) * 35)
         self.rect.y = max(30, min(screen_height // 2, new_y))
 
-    def update(self, screen_width: int, screen_height: int, enemy_bullets: list, player: Player = None):
+    def update(self, screen_width: int, screen_height: int, enemy_bullets: list, player: Player = None, may_charge: bool = True):
         if self.is_alive:
             self.move(screen_width)
             self.fly(screen_height)
@@ -327,7 +639,7 @@ class StrongMonster(Monster, Movable, Shieldable):
     def has_active_shield(self) -> bool:
         return self.shield_active
 
-    def update(self, screen_width: int, screen_height: int, enemy_bullets: list, player: Player = None):
+    def update(self, screen_width: int, screen_height: int, enemy_bullets: list, player: Player = None, may_charge: bool = True):
         if self.is_alive:
             self.activate_shield()
             self.move(screen_width)
@@ -361,7 +673,7 @@ class ShooterMonster(Monster, Movable, Shootable):
             enemy_bullets.append(EnemyBullet(self.rect.centerx, self.rect.bottom))
             self.shoot_cooldown = 110
 
-    def update(self, screen_width: int, screen_height: int, enemy_bullets: list, player: Player = None):
+    def update(self, screen_width: int, screen_height: int, enemy_bullets: list, player: Player = None, may_charge: bool = True):
         if self.is_alive:
             self.move(screen_width)
             self.shoot(enemy_bullets)
@@ -431,7 +743,7 @@ class ZombieMonster(Monster, Movable):
         self.attack_timer = random.randint(120, 300)
         self.direction_timer = 0
 
-    def update(self, screen_width: int, screen_height: int, enemy_bullets: list, player: Player = None):
+    def update(self, screen_width: int, screen_height: int, enemy_bullets: list, player: Player = None, may_charge: bool = True):
         if not self.is_alive:
             return
 
@@ -440,7 +752,10 @@ class ZombieMonster(Monster, Movable):
 
         if not self.is_charging:
             self.attack_timer -= 1
-            if self.attack_timer <= 0 and player is not None:
+            # attack_timer can sit at or below 0 for a few frames if
+            # another zombie is already charging (may_charge=False): it
+            # just stays "ready" and starts the instant its turn comes.
+            if self.attack_timer <= 0 and player is not None and may_charge:
                 self.is_charging = True
                 self.charge_timer = 120
 
@@ -476,7 +791,7 @@ class ChickenMonster(Monster, Movable, Shootable):
             enemy_bullets.append(EnemyBullet(self.rect.centerx, self.rect.bottom, kind="egg"))
             self.throw_cooldown = 100
 
-    def update(self, screen_width: int, screen_height: int, enemy_bullets: list, player: Player = None):
+    def update(self, screen_width: int, screen_height: int, enemy_bullets: list, player: Player = None, may_charge: bool = True):
         if self.is_alive:
             self.move(screen_width)
             self.shoot(enemy_bullets)
@@ -596,9 +911,58 @@ class LevelDirector:
     def __init__(self, builder: LevelBuilder):
         self.builder = builder
 
-    def construct(self, factory: WorldFactory) -> Level:
-        self.builder.reset().set_background(factory).add_monsters(factory)
+    def construct(self, factory: WorldFactory, positions=None) -> Level:
+        self.builder.reset().set_background(factory).add_monsters(factory, positions=positions)
         return self.builder.get_level()
+
+
+# ==========================================================
+# 8bis. Composite: a Wave is a group of monsters treated as one unit
+# ==========================================================
+class Wave:
+    """A Composite over Monster: GameWorld asks a Wave to update, or to
+    report whether it is cleared, exactly the way it would ask a single
+    monster - never needing to know, or loop over, how many monsters
+    the wave actually contains."""
+
+    def __init__(self, number: int, monsters: list = None):
+        self.number = number
+        self.monsters: list = monsters or []
+        # The first wave is deliberately very forgiving. Each later wave
+        # adds a small amount of health, while keeping every world's monster
+        # family unchanged.
+        self.health_multiplier = 0.40 + (number - 1) * 0.15
+        for monster in self.monsters:
+            monster.max_health = max(1.0, monster.max_health * self.health_multiplier)
+            monster.health = monster.max_health
+
+    def add_monster(self, monster: Monster):
+        self.monsters.append(monster)
+
+    def update(self, screen_width: int, screen_height: int, enemy_bullets: list, player: Player = None):
+        # Coordinate charging monsters (currently only ZombieMonster uses
+        # this): at most one may be mid-charge at a time, so they take
+        # turns instead of all rushing the target together. `may_charge`
+        # is accepted by every Monster subtype uniformly (most ignore
+        # it), so this needs no isinstance check on `monster`.
+        charging_already = any(getattr(m, "is_charging", False) for m in self.monsters if m.is_alive)
+        for monster in self.monsters:
+            if monster.is_alive:
+                monster.update(screen_width, screen_height, enemy_bullets, player, may_charge=not charging_already)
+                if getattr(monster, "is_charging", False):
+                    charging_already = True
+            elif monster.death_timer > 0:
+                monster.death_timer -= 1
+
+    def prune_dead(self):
+        """Drop monsters whose death-linger has fully expired."""
+        self.monsters = [m for m in self.monsters if m.is_alive or m.death_timer > 0]
+
+    def is_cleared(self) -> bool:
+        return len(self.monsters) > 0 and all(not m.is_alive for m in self.monsters)
+
+    def remaining_count(self) -> int:
+        return sum(1 for m in self.monsters if m.is_alive)
 
 
 # ==========================================================
@@ -610,21 +974,39 @@ class GameWorld:
     Produces a list of event names (strings) so the View/Controller can
     react (e.g. play a sound) without the Model depending on audio."""
 
-    # A new monster of the current world is spawned this often (Factory
-    # Method in action during play, not just at level start).
-    SPAWN_INTERVAL_FRAMES = 240
+    # Each wave adds monsters (capped) once the previous one is fully
+    # cleared - see _advance_wave() and WaveProgressObserver. No monster
+    # is ever added mid-wave anymore: a wave is a fixed, discrete batch,
+    # so the next one never "starts" before the current one is finished.
+    MAX_WAVE_MONSTERS = 14
 
     def __init__(self, width: int = SCREEN_WIDTH, height: int = SCREEN_HEIGHT):
         self.width = width
         self.height = height
         self.player: Player = None
-        self.monsters: list = []
+        self.current_wave: Wave = Wave(number=0, monsters=[])
         self.bullets: list = []
         self.enemy_bullets: list = []
+        self.rewards: list = []
+        self.decoy = None  # Graveyard-only: see activate_decoy()
+        self.wave_banner_timer = 0
         self.score = 0
-        self.status = "menu"  # "menu", "playing", or "game_over"
+        self.status = "menu"  # "menu", "playing", "paused", or "game_over"
         self.current_world = None
-        self.spawn_timer = self.SPAWN_INTERVAL_FRAMES
+
+        # Observer: independent reactions to a monster's death, kept
+        # alive across worlds/waves/restarts (they don't hold state of
+        # their own, they just react through `world` each time).
+        self.death_subject = Subject()
+        self.death_subject.attach(RewardDropObserver())
+        self.death_subject.attach(WaveProgressObserver())
+
+    @property
+    def monsters(self) -> list:
+        """The current wave IS the monster list (Composite): reading
+        world.monsters still works everywhere unchanged (View, bullet
+        collisions, ...), it is just backed by the Wave now."""
+        return self.current_wave.monsters
 
     def set_world(self, world_name: str):
         """Rebuild the whole level for the given world, using the
@@ -635,24 +1017,107 @@ class GameWorld:
 
         self.current_world = world_name
         self.player = Player(x=460, y=490)
-        self.monsters = level.monsters
+        self.player.shot_pattern = "radial" if world_name == "graveyard" else "fan"
+        # The clone is meaningful only in the zombie world. Give players
+        # one at the beginning while still allowing reward drops to add more.
+        if world_name == "graveyard":
+            self.player.decoy_charges = 1
+        self.current_wave = Wave(number=1, monsters=level.monsters)
+        self.wave_banner_timer = 150
         self.bullets.clear()
         self.enemy_bullets.clear()
+        self.rewards.clear()
+        self.decoy = None
         self.score = 0
         self.status = "playing"
-        self.spawn_timer = self.SPAWN_INTERVAL_FRAMES
 
     def reset(self):
         """Restart the current world (used by the Controller's 'R' key)."""
         self.set_world(self.current_world)
 
-    def _spawn_extra_monster(self):
-        """Factory Method used again mid-game: a fresh monster of the
-        active world's kind appears at a random edge position."""
+    def pause(self):
+        """Freeze a running game without changing any game state."""
+        if self.status == "playing":
+            self.status = "paused"
+
+    def resume(self):
+        """Resume a game that was frozen with :meth:`pause`."""
+        if self.status == "paused":
+            self.status = "playing"
+
+    def return_to_world_selection(self):
+        """Discard the active run and show the world-selection screen.
+
+        The Controller requests this transition; it does not need to know
+        which collections make up one game run.
+        """
+        self.bullets.clear()
+        self.enemy_bullets.clear()
+        self.rewards.clear()
+        self.decoy = None
+        self.current_wave = Wave(number=0, monsters=[])
+        self.player = None
+        self.current_world = None
+        self.status = "menu"
+
+    def _advance_wave(self):
+        """Build the next, slightly harder wave (Builder + Abstract
+        Factory again) once WaveProgressObserver reports this one clear -
+        never before. Only the monster count scales up - a world never
+        starts mixing in another world's monster kind."""
         factory = WORLD_FACTORIES[self.current_world]
-        x = random.choice([40, self.width - 40 - Monster.WIDTH])
-        y = random.randint(40, self.height // 2)
-        self.monsters.append(factory.create_monster(x, y))
+        next_number = self.current_wave.number + 1
+        count = min(5 + next_number, self.MAX_WAVE_MONSTERS)
+        positions = [
+            (random.randint(40, self.width - 40 - Monster.WIDTH), random.randint(30, self.height // 2))
+            for _ in range(count)
+        ]
+        level = LevelDirector(LevelBuilder()).construct(factory, positions=positions)
+        self.current_wave = Wave(number=next_number, monsters=level.monsters)
+        self.wave_banner_timer = 150
+
+    def get_zombie_target(self):
+        """Whichever object zombies should currently chase and attack:
+        the live Decoy if one is active, otherwise the real player. A
+        Monster never needs to know which one it got - both expose the
+        same .rect / .is_alive / .take_damage() shape."""
+        if self.decoy is not None and self.decoy.is_alive:
+            return self.decoy
+        return self.player
+
+    def activate_decoy(self) -> bool:
+        """Spend one decoy charge (Graveyard only) to drop a Decoy at the
+        player's current position. Returns False (does nothing) if there
+        is no charge, one is already active, or the world isn't Graveyard."""
+        if self.current_world != "graveyard" or self.decoy is not None:
+            return False
+        holder = base_player(self.player)
+        if holder.decoy_charges <= 0:
+            return False
+        holder.decoy_charges -= 1
+        self.decoy = Decoy(self.player.rect.x, self.player.rect.y)
+        return True
+
+    def _tick_player_abilities(self):
+        """Count every active ability layer down independently (so two
+        rewards picked up at different times each run their own full
+        duration), and splice out any that just expired - wherever in
+        the stack they are - while keeping the others in place."""
+        chain = []
+        node = self.player
+        while hasattr(node, "tick_ability"):
+            chain.append(node)
+            node = node.wrapped
+        base = node
+        if not chain:
+            return
+
+        survivors = [layer for layer in chain if not layer.tick_ability()]
+        rebuilt = base
+        for layer in reversed(survivors):
+            layer.wrapped = rebuilt
+            rebuilt = layer
+        self.player = rebuilt
 
     def update(self) -> list:
         """Advance the world by one frame. Returns a list of event names
@@ -663,51 +1128,66 @@ class GameWorld:
         if self.status != "playing":
             return events
 
-        # Occasionally spawn a new monster of the current world's kind.
-        self.spawn_timer -= 1
-        if self.spawn_timer <= 0:
-            self._spawn_extra_monster()
-            self.spawn_timer = self.SPAWN_INTERVAL_FRAMES
+        # Decorator: age out any temporary ability whose time is up.
+        self._tick_player_abilities()
 
-        # Update all monsters polymorphically (LSP); dead ones just tick
-        # down their death_timer (if any) instead of acting.
+        if self.wave_banner_timer > 0:
+            self.wave_banner_timer -= 1
+
+        # Graveyard-only Decoy: let its lifetime run out if nobody kills it.
+        if self.decoy is not None:
+            self.decoy.update()
+            if not self.decoy.is_alive:
+                self.decoy = None
+
+        # Composite: ask the current wave to update itself - GameWorld
+        # never loops over "how many monsters" here, the Wave does.
+        # Zombies chase whichever target is currently active (the real
+        # player, or a Decoy standing in for them).
+        target = self.get_zombie_target()
         enemy_bullets_before = len(self.enemy_bullets)
-        for monster in self.monsters:
-            if monster.is_alive:
-                monster.update(self.width, self.height, self.enemy_bullets, self.player)
-            elif monster.death_timer > 0:
-                monster.death_timer -= 1
+        self.current_wave.update(self.width, self.height, self.enemy_bullets, target)
 
         # Any enemy bullet that appeared this frame was just thrown/fired.
         for new_bullet in self.enemy_bullets[enemy_bullets_before:]:
             if new_bullet.kind == "egg":
                 events.append("chicken_throw")
 
-        # Drop fully-expired dead monsters from the world.
-        self.monsters = [m for m in self.monsters if m.is_alive or m.death_timer > 0]
+        # Drop fully-expired dead monsters from the current wave.
+        self.current_wave.prune_dead()
 
-        # A zombie touching the player deals the same damage as a projectile hit.
+        # A zombie touching its target (the player, or a Decoy standing in
+        # for them) deals the same damage as a projectile hit - this is
+        # already symmetric: colliderect() does not care which of the two
+        # moved into the other, contact is contact either way.
         for monster in self.monsters:
             if (
                 isinstance(monster, ZombieMonster)
                 and monster.is_alive
-                and self.player.is_alive
-                and monster.rect.colliderect(self.player.rect)
+                and target is not None
+                and getattr(target, "is_alive", False)
+                and monster.rect.colliderect(target.rect)
             ):
                 if monster.is_charging:
                     monster.finish_attack()
                 if monster.contact_cooldown == 0:
-                    self.player.take_damage(20)
+                    target.take_damage(20)
                     monster.contact_cooldown = 45
-                    events.append("player_hit")
-                    if not self.player.is_alive:
-                        self.status = "game_over"
-                        events.append("player_died")
+                    if target is self.decoy:
+                        events.append("decoy_hit")
+                        if not self.decoy.is_alive:
+                            events.append("decoy_destroyed")
+                            self.decoy = None
+                    else:
+                        events.append("player_hit")
+                        if not self.player.is_alive:
+                            self.status = "game_over"
+                            events.append("player_died")
                     break
 
         # Update player bullets and check collisions with monsters
         for bullet in self.bullets[:]:
-            bullet.update()
+            bullet.update(self.width, self.height)
             if not bullet.is_active:
                 self.bullets.remove(bullet)
                 continue
@@ -722,6 +1202,10 @@ class GameWorld:
                     if not monster.is_alive:
                         self.score += int(monster.max_health)
                         events.append(f"{tag}_killed")
+                        # Observer: reward drop and wave-clear checks react
+                        # to this death on their own, independently of
+                        # each other and of this collision code.
+                        self.death_subject.notify(monster, self)
                     else:
                         events.append(f"{tag}_hit")
                     break
@@ -738,5 +1222,33 @@ class GameWorld:
                 if not self.player.is_alive:
                     self.status = "game_over"
                     events.append("player_died")
+
+        # Rewards fall through the screen; uncollected pickups are removed
+        # once they leave it instead of piling up at the bottom.
+        for reward in self.rewards[:]:
+            if not reward.update(self.height):
+                self.rewards.remove(reward)
+
+        # Reward pickups. "decoy" (Graveyard-only) just adds a charge the
+        # player spends later with activate_decoy(); every other type
+        # wraps the player in its matching ability Decorator - or, if
+        # that same ability is already active, simply resets its timer
+        # instead of stacking a redundant second layer.
+        for reward in self.rewards[:]:
+            if self.player.is_alive and reward.rect.colliderect(self.player.rect):
+                if reward.reward_type == "decoy":
+                    base_player(self.player).decoy_charges += 1
+                elif reward.reward_type == "health":
+                    holder = base_player(self.player)
+                    holder.health = min(holder.max_health, holder.health + Reward.HEAL_AMOUNT)
+                else:
+                    decorator_cls = REWARD_DECORATORS[reward.reward_type]
+                    existing = find_ability_layer(self.player, decorator_cls)
+                    if existing is not None:
+                        existing.timer = existing.DURATION_FRAMES
+                    else:
+                        self.player = decorator_cls(self.player)
+                self.rewards.remove(reward)
+                events.append(f"reward_{reward.reward_type}")
 
         return events
